@@ -1,0 +1,454 @@
+/**
+ * @name MessageScanAI-Revenge
+ * @author anonymous
+ * @description Port of MessageScanAI (BetterDiscord) to Revenge-Xposed. Adds a per-message "Scan with AI" button that queries Google Gemini.
+ * @version 2.1.2-rev
+ *
+ * USAGE:
+ * - Place this file in your Revenge plugins folder.
+ * - Open plugin settings to paste your Gemini API key.
+ *
+ * LICENSE: original plugin MIT (keeps same license)
+ */
+
+/* =========================
+   Minimal compatibility shim
+   - Storage via localStorage with plugin-prefixed keys
+   - Simple UI modals via window.confirm/alert (fallback)
+   - fetch is used for network calls
+   - DOM injection logic mirrors original plugin
+   ========================= */
+
+const PLUGIN_KEYPREFIX = 'MessageScanAI_Rev_';
+
+class RevShim {
+  constructor(pluginName) { this.name = pluginName || 'MessageScanAI-Revenge'; }
+  save(key, value) { localStorage.setItem(PLUGIN_KEYPREFIX + key, JSON.stringify(value)); }
+  load(key) {
+    const v = localStorage.getItem(PLUGIN_KEYPREFIX + key);
+    try { return v === null ? null : JSON.parse(v); } catch { return null; }
+  }
+  alert(title, msg) { try { window.alert(title + '\n\n' + msg); } catch { /* noop */ } }
+  confirm(title, msg, onConfirm, onCancel) {
+    const ok = window.confirm(title + '\n\n' + msg);
+    if (ok && typeof onConfirm === 'function') onConfirm();
+    else if (!ok && typeof onCancel === 'function') onCancel();
+  }
+  openExternal(url) { try { require && require('electron') && require('electron').shell.openExternal(url); } catch { window.open(url, '_blank'); } }
+  log(...args) { console.log('[MessageScanAI-Revenge]', ...args); }
+  error(...args) { console.error('[MessageScanAI-Revenge]', ...args); }
+  // Minimal tooltip: set title attribute
+  setTooltip(elem, text) { if (elem && text) elem.setAttribute('title', text); }
+}
+
+const CONFIG = {
+  defaultModel: 'gemini-2.5-flash-lite',
+  settings: {
+    'api-key': '',
+    'gemini-model': 'gemini-2.5-flash-lite',
+    'highlight-style': 'line-highlight',
+    'force-light': false,
+    'tos-accepted': false,
+    'version': '2.1.2-rev',
+  },
+};
+
+// reuse original icons (trimmed strings)
+const ICONS = {
+  scan: `<svg viewBox="0 0 24 24" width="20" height="20">${/* scan path */''}
+    <path fill="currentColor" d="M9.9,23c-.4,0-.8-.3-1-.7l-1.7-4.5c0-.2-.2-.3-.4-.4l-4.5-1.7c-.6-.2-.8-.8-.6-1.4,0-.3.3-.5.6-.6l4.5-1.7c.2,0,.4-.2.4-.4l1.7-4.5c.2-.6.8-.8,1.4-.6.3,0,.5.3.6.6l1.7,4.5c0,.2.2.3.4.4l4.4,1.7c.4.2.7.6.7,1s-.3.8-.7,1l-4.4,1.8c-.2.1-.3.2-.4.4l-1.7,4.5c0,.3-.5.6-1,.6Z"/></svg>`,
+  clear: `<svg viewBox="0 0 24 24" width="20" height="20">${/* clear path */''}
+    <path fill="currentColor" d="M10.4,10.3c.4-.4.9-.4,1.3,0l4.9,4.9,4.9-4.9c.4-.4.9-.4,1.3,0s.4,1,0,1.3l-4.9,4.9,4.9,4.9c.4.4.4,1,0,1.3s-.9.4-1.3,0l-4.9-4.9-4.9,4.9c-.4.4-.9.4-1.3,0s-.4-1,0-1.3l4.9-4.9-4.9-4.9c-.4-.4-.4-.9,0-1.3Z"/></svg>`,
+};
+/* =========================
+   Plugin core (Revenge-Xposed style)
+   We'll export the plugin class for the common Revenge loader that
+   expects a class with onStart/onStop. This matches the "BD-style"
+   wrapper many Revenge-Xposed builds support.
+   ========================= */
+
+const PLUGIN_NAME = 'MessageScanAI-Revenge';
+
+module.exports = class MessageScanAI extends (global.Plugin?.constructor || class {}) {
+  constructor() {
+    super?.();
+    this._shim = new RevShim(PLUGIN_NAME);
+    this._settings = Object.assign({}, CONFIG.settings, this._shim.load('settings') || {});
+    this._observer = null;
+    this._injected = new WeakSet();
+  }
+
+  // helpers for settings persistence
+  _saveSettings() { this._shim.save('settings', this._settings); }
+  _get(k) { return this._settings[k]; }
+  _set(k, v) { this._settings[k] = v; this._saveSettings(); }
+
+  onStart() {
+    this._shim.log('Starting plugin');
+    // ensure ToS accepted
+    if (!this._get('tos-accepted')) {
+      this._showTos();
+    }
+    // begin initialization
+    this._init();
+  }
+
+  onStop() {
+    this._shim.log('Stopping plugin');
+    this._teardown();
+  }
+
+  onSwitch() { /* optional: re-initialize if Revenge exposes this */ this._init(); }
+
+  /* =========
+     Initialization & DOM observer
+     ========= */
+  _init() {
+    // attempt to find message container (discord web client DOM)
+    const attempt = () => {
+      const sample = document.querySelector('[class*="buttonContainer"], [class*="messageContent"], [class*="messageListItem"]');
+      if (!sample) {
+        // keep trying a few times
+        setTimeout(attempt, 500);
+        return;
+      }
+      // inject all existing message buttons
+      document.querySelectorAll('[class*="buttonContainer"]').forEach(node => this._injectButton(node));
+      // observer for future messages
+      if (!this._observer) {
+        this._observer = new MutationObserver((mutList) => {
+          for (const m of mutList) {
+            m.addedNodes.forEach(node => {
+              if (!(node instanceof HTMLElement)) return;
+              if (node.querySelector && node.querySelector('[class*="buttonContainer"]')) {
+                node.querySelectorAll('[class*="buttonContainer"]').forEach(n => this._injectButton(n));
+              }
+              if (node.classList && (node.classList.value.includes('messageListItem') || node.classList.value.includes('messages'))) {
+                // safe re-init
+                document.querySelectorAll('[class*="buttonContainer"]').forEach(n => this._injectButton(n));
+              }
+            });
+          }
+        });
+        // attach at highest-level app element when available
+        const root = document.querySelector('div[class*="app-"], #app-mount, body');
+        if (root) this._observer.observe(root, { childList: true, subtree: true });
+      }
+    };
+    attempt();
+  }
+
+  _teardown() {
+    // remove injected elements
+    document.querySelectorAll('.msai-element').forEach(e => e.remove());
+    document.querySelectorAll('.msai-msg').forEach(e => e.remove());
+    if (this._observer) { this._observer.disconnect(); this._observer = null; }
+  }
+
+  /* =========
+     Settings UI (simple)
+     - Because Revenge builds vary, we offer a basic HTML settings panel
+     - If your client provides a settings UI hook, you can wire this to it
+     ========= */
+  getSettingsPanel() {
+    const container = document.createElement('div');
+    container.style.padding = '10px';
+    const mkRow = (labelText, input) => {
+      const row = document.createElement('div');
+      row.style.marginBottom = '8px';
+      const label = document.createElement('label');
+      label.textContent = labelText;
+      label.style.display = 'block';
+      label.style.fontWeight = '600';
+      row.appendChild(label);
+      row.appendChild(input);
+      return row;
+    };
+
+    const apiInput = document.createElement('input');
+    apiInput.type = 'text';
+    apiInput.style.width = '100%';
+    apiInput.placeholder = 'Paste Gemini API key here';
+    apiInput.value = this._get('api-key') || '';
+    apiInput.onchange = (e) => { this._set('api-key', e.target.value); };
+
+    const modelInput = document.createElement('input');
+    modelInput.type = 'text';
+    modelInput.style.width = '100%';
+    modelInput.value = this._get('gemini-model') || CONFIG.defaultModel;
+    modelInput.onchange = (e) => { this._set('gemini-model', e.target.value); };
+
+    const highlightSelect = document.createElement('select');
+    ['line-highlight','all','line-color','line','color','none'].forEach(opt => {
+      const o = document.createElement('option'); o.value = opt; o.textContent = opt; highlightSelect.appendChild(o);
+    });
+    highlightSelect.value = this._get('highlight-style') || 'line-highlight';
+    highlightSelect.onchange = (e) => { this._set('highlight-style', e.target.value); };
+
+    const forceLight = document.createElement('input');
+    forceLight.type = 'checkbox';
+    forceLight.checked = !!this._get('force-light');
+    forceLight.onchange = (e) => { this._set('force-light', e.target.checked); };
+
+    container.appendChild(mkRow('Gemini API Key', apiInput));
+    container.appendChild(mkRow('Gemini Model (advanced)', modelInput));
+    container.appendChild(mkRow('Highlight Style', highlightSelect));
+    container.appendChild(mkRow('Force Light Mode', forceLight));
+
+    const saveBtn = document.createElement('button');
+    saveBtn.textContent = 'Save Settings';
+    saveBtn.onclick = () => { this._saveSettings(); this._shim.alert('Saved', 'Settings saved.'); };
+    container.appendChild(saveBtn);
+
+    return container;
+  }
+/* =========
+   Button injection & UI behavior
+   - clone an existing message action button if available
+   - fallback: create a small inline button
+   ========= */
+
+  _injectButton(parentNode) {
+    try {
+      // avoid injecting twice into same container
+      if (!parentNode || !(parentNode instanceof HTMLElement)) return;
+      if (parentNode.querySelector('.msai-element')) return;
+
+      // try to find an existing Discord-like button to clone (last button in container)
+      const discordButtons = parentNode.querySelectorAll('button, [role="button"]');
+      let newButton;
+      if (discordButtons && discordButtons.length) {
+        const last = discordButtons[discordButtons.length - 1];
+        newButton = last.cloneNode(true);
+        last.before(newButton);
+        // strip listeners by replacing with shallow clone (we already cloned but to be safe)
+        const clean = newButton.cloneNode(true);
+        newButton.replaceWith(clean);
+        newButton = clean;
+      } else {
+        // fallback button
+        newButton = document.createElement('button');
+        parentNode.prepend(newButton);
+      }
+
+      newButton.classList.add('msai-element');
+      newButton.style.minWidth = '28px';
+      newButton.style.minHeight = '28px';
+      newButton.style.display = 'inline-flex';
+      newButton.style.alignItems = 'center';
+      newButton.style.justifyContent = 'center';
+      newButton.style.marginRight = '6px';
+      newButton.innerHTML = ICONS.scan;
+      this._shim.setTooltip(newButton, 'Scan With AI');
+
+      // click handler
+      newButton.addEventListener('click', async (ev) => {
+        ev.stopPropagation();
+        // find the message element (walk up to a messageListItem)
+        let target = ev.target;
+        while (target && !target.classList?.value?.includes('messageListItem') && !target.classList?.value?.includes('message-')) {
+          target = target.parentElement;
+        }
+        const messageEl = target || ev.target.closest('[class*="messageListItem"], [class*="message-"]');
+        if (!messageEl) { this._shim.alert('Error', 'Could not find message to scan.'); return; }
+
+        // find message content element
+        const messageContentNodes = messageEl.querySelectorAll('[class*="messageContent"], [class*="markup"], .markup-]');
+        const messageBody = messageContentNodes[messageContentNodes.length - 1] || messageEl;
+
+        // If already scanned, clear it
+        if (messageBody.querySelector('.msai-msg')) {
+          messageBody.querySelector('.msai-msg').remove();
+          messageEl.style.removeProperty('background');
+          messageEl.style.removeProperty('box-shadow');
+          messageBody.style.removeProperty('color');
+
+          newButton.innerHTML = ICONS.scan;
+          this._shim.setTooltip(newButton, 'Scan With AI');
+          return;
+        }
+
+        // run AI scan
+        const rating = await this._askAI(messageEl.innerHTML);
+        if (!rating) return;
+
+        // set clear icon
+        newButton.innerHTML = ICONS.clear;
+        this._shim.setTooltip(newButton, 'Clear AI Scan');
+
+        // apply highlight
+        this._highlightMsg(messageEl, messageBody, rating);
+      });
+
+    } catch (err) {
+      this._shim.error('injectButton failed', err);
+    }
+  }
+
+  _highlightMsg(targetMessage, messageBody, rating) {
+    try {
+      let color, msg, showReason;
+      const lightMode = this._get('force-light') || document.querySelector('html')?.classList?.contains('theme-light');
+
+      switch ((rating.rating || 'unsure').toLowerCase()) {
+        case 'safe':
+          color = { solid: lightMode ? '#008000' : '#40ff40', highlight: 'rgba(0, 200, 0, 0.12)' };
+          msg = 'THIS MESSAGE IS VERY LIKELY SAFE';
+          showReason = false;
+          break;
+        case 'caution':
+          color = { solid: lightMode ? '#808000' : '#ffff40', highlight: 'rgba(200, 200, 0, 0.12)' };
+          msg = 'PROCEED WITH CAUTION';
+          showReason = true;
+          break;
+        case 'scam':
+          color = { solid: lightMode ? '#800000' : '#ff4040', highlight: 'rgba(200, 0, 0, 0.12)' };
+          msg = 'THIS MESSAGE IS VERY LIKELY A SCAM';
+          showReason = true;
+          break;
+        default:
+          color = { solid: lightMode ? '#000000' : '#ffffff', highlight: 'rgba(200, 200, 200, 0.12)' };
+          msg = 'FAILED TO DETERMINE SCAM LIKELIHOOD';
+          showReason = true;
+          break;
+      }
+
+      switch (this._get('highlight-style')) {
+        case 'all':
+          targetMessage.style.boxShadow = `2px 0 0 0 ${color.solid} inset`;
+          targetMessage.style.background = color.highlight;
+          messageBody.style.color = color.solid;
+          break;
+        case 'line-color':
+          targetMessage.style.boxShadow = `2px 0 0 0 ${color.solid} inset`;
+          messageBody.style.color = color.solid;
+          break;
+        case 'line':
+          targetMessage.style.boxShadow = `2px 0 0 0 ${color.solid} inset`;
+          break;
+        case 'color':
+          messageBody.style.color = color.solid;
+          break;
+        case 'none':
+          break;
+        default:
+          targetMessage.style.background = color.highlight;
+          targetMessage.style.boxShadow = `2px 0 0 0 ${color.solid} inset`;
+          break;
+      }
+
+      const reason = rating.reason ? `<br/><br/><b>Reason:</b> ${this._escapeHtml(rating.reason)}` : '';
+      const msgEl = document.createElement('div');
+      msgEl.classList.add('msai-msg');
+      msgEl.style.color = color.solid;
+      msgEl.style.fontSize = '75%';
+      msgEl.style.lineHeight = 'normal';
+      msgEl.style.marginTop = '6px';
+      msgEl.innerHTML = `${this._escapeHtml(msg)}${showReason ? reason : ''}`;
+      messageBody.appendChild(msgEl);
+
+    } catch (err) {
+      this._shim.error('highlightMsg failed', err);
+    }
+  }
+
+  _escapeHtml(str) {
+    if (!str) return '';
+    return String(str).replace(/[&<>"']/g, s => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[s]));
+  }
+/* =========
+   Network: askAI + enumModels
+   - uses fetch to call Google Gemini generative language endpoints
+   - expects user-provided API key
+   ========= */
+
+  async _askAI(messageHtml) {
+    const apiKey = this._get('api-key');
+    if (!apiKey) { this._showSetup(); return null; }
+
+    try {
+      // Build the prompt similarly to original plugin (sanitized)
+      const prompt = `The following message is from a Discord chat. It is encoded in raw HTML form, which should not be mentioned in your summary.
+How likely is it to be a scam, phishing attempt, or any other form of intentionally misleading message?
+Respond with either "safe", "caution", "scam", or "unsure", followed by a "|" and a one-sentence description of why you rated it that way.
+Everything after the following colon is part of the message:
+:
+${messageHtml}`;
+
+      const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(this._get('gemini-model') || CONFIG.defaultModel)}:generateContent?key=${encodeURIComponent(apiKey)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          safetySettings: [
+            { category: 'HARM_CATEGORY_HARASSMENT', threshold: 'BLOCK_NONE' },
+            { category: 'HARM_CATEGORY_HATE_SPEECH', threshold: 'BLOCK_NONE' },
+            { category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', threshold: 'BLOCK_NONE' },
+            { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'BLOCK_NONE' },
+          ],
+        }),
+      });
+
+      if (!resp.ok) {
+        // basic error handling: show friendly modal
+        this._shim.error('Gemini API error', resp.status, resp.statusText);
+        try {
+          const json = await resp.json();
+          this._shim.alert(`${resp.status} ${resp.statusText}`, json?.error?.message || 'Google Gemini rejected the request.');
+        } catch {
+          this._shim.alert(`${resp.status} ${resp.statusText}`, 'Google Gemini rejected the request.');
+        }
+        return null;
+      }
+
+      const json = await resp.json();
+      const candidate = json?.candidates?.[0];
+      const text = candidate?.content?.parts?.[0]?.text || '';
+      const parts = text.toLowerCase().split('|');
+      return { rating: (parts[0] || 'unsure').trim(), reason: (parts[1] || '').trim() };
+
+    } catch (err) {
+      this._shim.error('askAI failed', err);
+      this._shim.alert('Error', 'Failed to contact Gemini API. Check network and API key.');
+      return null;
+    }
+  }
+
+  async _enumModels() {
+    const apiKey = this._get('api-key');
+    if (!apiKey) return null;
+    try {
+      const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`, { method: 'GET' });
+      if (!resp.ok) return null;
+      const json = await resp.json();
+      if (!Array.isArray(json.models)) return null;
+      return json.models.map(m => ({ label: m.name, value: m.name }));
+    } catch (err) {
+      this._shim.error('enumModels failed', err);
+      return null;
+    }
+  }
+
+  /* =========
+     Helper UIs: ToS + Setup prompt
+     These use the shim.confirm/alert for compatibility
+     ========= */
+  _showTos() {
+    const msg = `MessageScanAI uses the Google Gemini API. By accepting, you agree to Google's Terms of Service and acknowledge scanned messages may be used by Google. Accept?`;
+    this._shim.confirm('Google Gemini Terms of Service', msg, () => {
+      this._set('tos-accepted', true);
+      this._shim.log('ToS accepted');
+      this._init();
+    }, () => {
+      this._set('tos-accepted', false);
+      this._shim.alert('Disabled', 'Plugin will remain disabled until you accept the ToS and restart it.');
+    });
+  }
+
+  _showSetup() {
+    this._shim.confirm('Setup', 'MessageScanAI needs a Google Gemini API key to work. Would you like to open the API key page?', () => {
+      this._shim.openExternal('https://makersuite.google.com/app/apikey');
+    }, () => {});
+  }
+
+};
